@@ -286,6 +286,52 @@ def create_sample_image() -> np.ndarray:
     return img
 
 
+def psnr_quality_label(psnr: float) -> str:
+    """Return a plain-language interpretation of a PSNR value."""
+    if psnr == float("inf"):
+        return "Perfect — identical to original"
+    if psnr >= 40:
+        return "Excellent — virtually indistinguishable"
+    if psnr >= 30:
+        return "Good — minor artefacts if you look closely"
+    if psnr >= 25:
+        return "Fair — noticeable quality loss"
+    if psnr >= 20:
+        return "Poor — clearly degraded"
+    return "Very poor — heavy distortion"
+
+
+def create_block_visualisation(
+    original_block: np.ndarray,
+    dct_coeffs: np.ndarray,
+    quantised: np.ndarray,
+    reconstructed_block: np.ndarray,
+):
+    """Create a 4-panel figure showing the compression pipeline for one block."""
+    fig, axes = plt.subplots(1, 4, figsize=(14, 3.5))
+
+    axes[0].imshow(original_block, cmap="gray", vmin=0, vmax=255)
+    axes[0].set_title("Original pixels", fontsize=10)
+
+    # Log-scale magnitude for DCT visualisation (DC is huge, AC are tiny)
+    dct_vis = np.log1p(np.abs(dct_coeffs))
+    axes[1].imshow(dct_vis, cmap="inferno")
+    axes[1].set_title("DCT coefficients\n(log magnitude)", fontsize=10)
+
+    q_vis = np.log1p(np.abs(quantised))
+    axes[2].imshow(q_vis, cmap="inferno")
+    axes[2].set_title("After quantisation\n(log magnitude)", fontsize=10)
+
+    axes[3].imshow(reconstructed_block, cmap="gray", vmin=0, vmax=255)
+    axes[3].set_title("Reconstructed", fontsize=10)
+
+    for ax in axes:
+        ax.axis("off")
+
+    fig.tight_layout()
+    return fig
+
+
 def main():
     st.set_page_config(
         page_title="DCT Image Compression Demo",
@@ -299,55 +345,75 @@ def main():
         "visual fidelity and data retention."
     )
 
-    # ---- Sidebar: explanation of DC vs AC coefficients ---------------------
+    # ---- Sidebar -----------------------------------------------------------
     with st.sidebar:
-        st.header("Understanding DCT Coefficients")
+        # --- Quick-start guide ----------------------------------------------
+        st.header("Quick Start")
+        st.markdown(
+            """
+1. **Load an image** (or use the built-in test image).
+2. **Drag the sliders** to compress it.
+3. **Watch the results** update in real time.
+
+**Try this first:** set *Quality* to 5 and *Coefficients*
+to 10 — you'll see dramatic blocking artefacts. Then slowly
+increase both to see the image recover.
+            """
+        )
+
+        st.divider()
+
+        # --- How it works ---------------------------------------------------
+        st.header("How JPEG Compression Works")
+        st.markdown(
+            """
+JPEG compression follows a simple pipeline:
+
+**Split** the image into tiny 8x8 pixel blocks.
+
+**Transform** each block with the DCT — this converts pixel
+brightness values into *frequency* values (smooth patterns vs
+fine detail).
+
+**Quantise** — divide each frequency value by a number from a
+table and round. This is where information is *permanently
+lost*. Large divisors in the table = more rounding = more loss.
+
+**Discard** — after rounding, many high-frequency values become
+zero. These zeroes compress extremely well.
+
+**Reconstruct** — multiply back and apply the inverse DCT to
+recover an *approximate* image.
+
+The two sliders on this page control steps 3 and 4:
+- **Quality** controls how aggressively we quantise.
+- **Coefficients to keep** controls how many frequency
+  components we retain.
+            """
+        )
+
+        st.divider()
+
+        # --- DC vs AC explanation -------------------------------------------
+        st.header("DC vs AC Coefficients")
         st.markdown(
             r"""
-**DC vs AC Coefficients — A Beginner's Guide**
+Each 8x8 block produces 64 frequency coefficients:
 
-When we apply the 2D DCT to an 8$\times$8 block of pixels, we obtain
-a grid of 64 **frequency coefficients**. Each one tells us how much of
-a particular spatial pattern (a "basis function") is present in that
-block.
+**DC coefficient** (position 0,0) = the **average brightness**
+of the block. Think of it as the block's base colour. "DC"
+comes from *Direct Current* — a constant, non-changing signal.
 
----
+**AC coefficients** (the other 63) = **detail and texture**.
+Low-frequency AC = gentle gradients; high-frequency AC = sharp
+edges and fine patterns. "AC" comes from *Alternating Current*
+— signals that oscillate.
 
-**The DC coefficient** is the single value at position (0, 0) — the
-top-left corner. It represents the **average brightness** of the
-entire block.
-
-- "DC" stands for *Direct Current*, borrowed from electrical
-  engineering where it describes a constant, non-oscillating signal.
-- If every pixel in the block had the same intensity, the DC
-  coefficient alone would perfectly describe it; all other
-  coefficients would be zero.
-- It is typically the **largest** coefficient in magnitude, which is
-  why JPEG treats it specially (encoding it as a difference from the
-  previous block's DC value).
-
----
-
-**The AC coefficients** are the remaining 63 values. They capture
-progressively finer **spatial detail**:
-
-- "AC" stands for *Alternating Current* — signals that oscillate.
-- Low-frequency AC coefficients (near the top-left) describe gentle
-  gradients and broad edges.
-- High-frequency AC coefficients (near the bottom-right) describe
-  sharp edges, texture, and noise.
-- The zig-zag scan orders them from low to high frequency so that,
-  after quantisation, the trailing high-frequency zeroes can be
-  efficiently run-length encoded.
-
----
-
-**Why this matters for compression:**
-Human vision is far more sensitive to smooth, low-frequency
-information (DC and nearby AC) than to fine high-frequency detail.
-JPEG exploits this by **quantising high-frequency coefficients more
-aggressively** — the eye barely notices their loss, yet the file size
-drops dramatically.
+**Why this matters:** your eyes are very sensitive to average
+brightness but much less sensitive to fine texture. JPEG
+exploits this — it keeps the DC value precise but rounds the
+high-frequency AC values aggressively. You barely notice the
+lost detail, but the file shrinks dramatically.
             """
         )
 
@@ -382,33 +448,61 @@ drops dramatically.
     # ---- Compression controls ----------------------------------------------
     st.subheader("2. Compression Controls")
 
+    # Presets
+    st.markdown("**Presets** — try these to see the range of compression:")
+    preset_cols = st.columns(5)
+    presets = [
+        ("Near-lossless", 95, 64),
+        ("High quality", 75, 50),
+        ("Medium", 50, 30),
+        ("Low quality", 20, 15),
+        ("Extreme", 5, 5),
+    ]
+    for col, (label, q_val, k_val) in zip(preset_cols, presets):
+        if col.button(label, use_container_width=True):
+            st.session_state["quality_slider"] = q_val
+            st.session_state["keep_n_slider"] = k_val
+            st.rerun()
+
     col_q, col_k = st.columns(2)
     with col_q:
         quality = st.slider(
-            "Quantisation quality (1 = heaviest, 100 = lightest)",
+            "Quality — how precisely to store each frequency value",
             min_value=1,
             max_value=100,
             value=50,
+            key="quality_slider",
             help=(
-                "Scales the JPEG luminance quantisation table. Lower values "
-                "quantise more aggressively, discarding more information."
+                "Controls the quantisation step sizes. At 100, values are "
+                "barely rounded (near-lossless). At 1, values are rounded "
+                "very coarsely — small file but heavy artefacts."
             ),
         )
     with col_k:
         keep_n = st.slider(
-            "Coefficients to keep per block (zig-zag order)",
+            "Coefficients to keep — how much detail to retain",
             min_value=1,
             max_value=64,
             value=64,
+            key="keep_n_slider",
             help=(
-                "Retain only the first N coefficients in zig-zag scan order. "
-                "The zig-zag visits low-frequency coefficients first, so "
-                "reducing N discards high-frequency detail."
+                "Each 8x8 block has 64 frequency coefficients, ordered from "
+                "low frequency (smooth shapes) to high frequency (fine "
+                "detail). This slider discards everything after the Nth "
+                "coefficient. Try 10 to keep only broad shapes, or 64 to "
+                "keep everything."
             ),
         )
 
     # Show the scaled quantisation table
-    with st.expander("View scaled quantisation table"):
+    with st.expander("Advanced: view the quantisation table being used"):
+        st.markdown(
+            "Each number below is a divisor. DCT coefficients are divided by "
+            "these values and rounded — larger divisors mean more rounding "
+            "(more loss). The table values increase towards the bottom-right "
+            "because those correspond to high-frequency detail that the eye "
+            "is less sensitive to."
+        )
         q_table = scaled_quantisation_table(quality)
         st.dataframe(
             q_table.astype(int),
@@ -424,9 +518,14 @@ drops dramatically.
 
     st.subheader("3. Results")
 
-    m1, m2 = st.columns(2)
+    m1, m2, m3 = st.columns(3)
     m1.metric("PSNR", f"{psnr:.2f} dB" if psnr != float("inf") else "Inf (identical)")
-    m2.metric("Est. Compression Ratio", f"{ratio:.1f}:1")
+    m2.metric("Quality Verdict", psnr_quality_label(psnr))
+    m3.metric(
+        "Est. Compression Ratio",
+        f"{ratio:.1f}:1",
+        help="How many times smaller the data is. 10:1 means ~10x smaller.",
+    )
 
     # ---- Visual comparison -------------------------------------------------
     col_orig, col_recon, col_err = st.columns(3)
@@ -451,8 +550,9 @@ drops dramatically.
     # ---- Single-block inspector --------------------------------------------
     st.subheader("4. Single Block Inspector")
     st.markdown(
-        "Select a block to inspect its DCT coefficients before and after "
-        "quantisation."
+        "Pick any 8x8 block from the image to see each step of the "
+        "compression pipeline applied to it. This is the best way to "
+        "understand what the DCT actually *does* to your pixels."
     )
 
     max_block_row = (image.shape[0] // 8) - 1
@@ -476,30 +576,46 @@ drops dramatically.
     dct_trunc = truncate_coefficients(dct_raw, keep_n)
     q_table = scaled_quantisation_table(quality)
     dct_quantised = quantise_block(dct_trunc, q_table)
+    dct_dequantised = dequantise_block(dct_quantised, q_table)
+    recon_block = inverse_dct_block(dct_dequantised)
+    recon_block = np.clip(recon_block, 0, 255)
 
-    ins1, ins2, ins3 = st.columns(3)
-    with ins1:
-        st.markdown("**Original pixels**")
-        st.dataframe(block.astype(int), use_container_width=True)
-    with ins2:
-        st.markdown("**DCT coefficients (truncated)**")
-        st.dataframe(
-            np.round(dct_trunc, 1),
-            use_container_width=True,
-        )
-    with ins3:
-        st.markdown("**After quantisation**")
-        st.dataframe(
-            dct_quantised.astype(int),
-            use_container_width=True,
-        )
+    # Visual pipeline
+    fig = create_block_visualisation(block, dct_trunc, dct_quantised, recon_block)
+    st.pyplot(fig)
+    plt.close(fig)
 
+    # Interpretation
     dc_val = dct_raw[0, 0]
-    st.caption(
-        f"DC coefficient (average brightness proxy): **{dc_val:.1f}** | "
-        f"Non-zero AC coefficients after processing: "
-        f"**{np.count_nonzero(dct_quantised) - (1 if dct_quantised[0,0] != 0 else 0)}** / 63"
+    nonzero_ac = np.count_nonzero(dct_quantised) - (
+        1 if dct_quantised[0, 0] != 0 else 0
     )
+    st.markdown(
+        f"**DC coefficient** (average brightness): **{dc_val:.1f}** — "
+        f"this single number captures the block's overall tone.  \n"
+        f"**Non-zero AC coefficients** after compression: **{nonzero_ac}** / 63 "
+        f"— these are the detail values that survived quantisation. "
+        f"{'All detail preserved.' if nonzero_ac == 63 else 'The rest were rounded to zero (lost).' if nonzero_ac > 0 else 'All detail was lost — only the average brightness remains.'}"
+    )
+
+    # Raw numbers behind an expander so they don't overwhelm beginners
+    with st.expander("View raw coefficient tables"):
+        ins1, ins2, ins3 = st.columns(3)
+        with ins1:
+            st.markdown("**Original pixels**")
+            st.dataframe(block.astype(int), use_container_width=True)
+        with ins2:
+            st.markdown("**DCT coefficients (truncated)**")
+            st.dataframe(
+                np.round(dct_trunc, 1),
+                use_container_width=True,
+            )
+        with ins3:
+            st.markdown("**After quantisation**")
+            st.dataframe(
+                dct_quantised.astype(int),
+                use_container_width=True,
+            )
 
 
 if __name__ == "__main__":
